@@ -1,6 +1,6 @@
 # Current State
 
-Last updated: 2026-10-29.
+Last updated: 2026-11-25.
 
 ## Purpose
 
@@ -20,6 +20,7 @@ Short continuity file for native Codex compaction and new chats. Keep this file 
 
 ## Current Work
 
+- Current Goal: integrate the approved matched-LD valuation correction into the scheduled checkout; see `docs/superpowers/plans/2026-11-25-integrate-valuation-guard.md` and active `TASK-064`. The scheduler must not be manually invoked; the first natural scheduled cycle is the runtime observation. Preserve the pre-existing dirty worktree and root `=` file.
 - Planning request: replace OpenRouter analysis with local Codex CLI, exactly `gpt-6-luna` / `medium`. TASK-052 documents the design and implementation wave in `docs/superpowers/specs/2026-10-21-codex-cli-analysis-design.md` and `docs/superpowers/plans/2026-10-21-codex-cli-analysis.md`.
 - User approved implementing the saved wave. TASK-053 completed in `b00f295`; TASK-054 completed offline in `5b64027`; TASK-055 completed and independently audited in `299cd4e`.
 - User authorized unlimited synthetic TASK-056 inferences for fixed synthetic context/Luna-medium/sanitized diagnostics; that authorization alone excluded scheduler/live Binance/Earn/TASK-057. A separate TASK-057 cutover and next scheduled live-cycle approval was received on 2026-10-24 and is recorded below. Root cause confirmed: Git for Windows descendants of `codex exec` retained temp files after the CLI exited (Restart Manager found Git in all 5 observed cleanup failures). Reaper now pins and revalidates descendant process handles, then terminates only those descendants before cleanup. Three consecutive synthetic inferences were accepted; 12 descendants terminated, zero busy cleanup errors. Focused replay/adapter/launcher -> 46 passed; full suite -> 367 passed and 7 known baseline failures. `fe37b5d` was the pre-cutover production baseline; TASK-057 advanced production as recorded below. This authorization supersedes older notes below that say no further inference was authorized.
@@ -36,7 +37,9 @@ Short continuity file for native Codex compaction and new chats. Keep this file 
 ## Context Economy
 
 - Before starting each new task in the same session, use focused `mcp context-mode` lookup, then reload the canonical docs and active card.
-- Prefer `ctx_execute_file`, `ctx_index`, and focused `ctx_search` for large files or history.
+- Current Context Mode Engine tools: `ctx_execute` (including optional `file`), `ctx_batch`, `ctx_index`, `ctx_search`, `ctx_resume`, `ctx_stats`, `ctx_doctor`, `ctx_upgrade`, and `ctx_purge`. Do not use obsolete `ctx_execute_file` or `ctx_batch_execute` names.
+- After compaction, use `ctx_resume`; use `ctx_doctor` for health checks. `ctx_upgrade` and `ctx_purge` require an explicit user request because they mutate the installation or delete indexed data.
+- 2026-11-21 `ctx_doctor`: Engine 2.2.1 reported latest; current hook round-trip, MCP, project, database, and index checks passed. Legacy data/temp artifacts and a prior hook error remain reported; no upgrade or cleanup was performed.
 - Use native Codex compaction when the context grows, but persist important handoff state here or in the active card first.
 
 ## Latest Verified State
