@@ -629,18 +629,9 @@ def run_rebalance(args: argparse.Namespace) -> int:
                 simple_earn_products = {}
                 simple_earn_by_asset = {}
 
-        earn_balances = (
-            _balances_from_earn(simple_earn_positions) if simple_earn_positions else []
-        )
-        combined_balances = list(balances)
-        if earn_balances:
-            combined_balances.extend(earn_balances)
-        price_source = combined_balances or balances
+        price_source = _valuation_balances(balances, simple_earn_positions) or balances
         asset_prices = _fetch_asset_prices(
             client, price_source, target_weights, args.quote
-        )
-        consolidated_snapshot = compute_current_weights(
-            price_source, asset_prices, args.quote
         )
         macro_snapshot = fetch_macro_snapshot()
 
@@ -778,6 +769,19 @@ def run_rebalance(args: argparse.Namespace) -> int:
                 detail=f"Snapshot loaded ({summary})",
             )
 
+        _fail_closed_on_unpriced_holdings(
+            auditor=auditor,
+            run_id=auditor.run_id or "unknown",
+            quote=args.quote,
+            spot_balances=balances,
+            earn_positions=simple_earn_positions,
+            prices=asset_prices,
+            data_quality=simple_earn_snapshot_quality,
+        )
+        valuation_balances = _valuation_balances(balances, simple_earn_positions)
+        consolidated_snapshot = compute_current_weights(
+            valuation_balances, asset_prices, args.quote
+        )
         holdings_context = _build_holdings_context(
             spot_balances=balances,
             earn_positions=simple_earn_positions,
@@ -842,11 +846,23 @@ def run_rebalance(args: argparse.Namespace) -> int:
             )
             raise PortfolioError("No balances available to plan a rebalance")
 
-        price_source = combined_balances or balances
+        price_source = _valuation_balances(balances, simple_earn_positions) or balances
         asset_prices = _fetch_asset_prices(
             client, price_source, refined_targets, args.quote
         )
-        full_snapshot = compute_current_weights(price_source, asset_prices, args.quote)
+        _fail_closed_on_unpriced_holdings(
+            auditor=auditor,
+            run_id=auditor.run_id or "unknown",
+            quote=args.quote,
+            spot_balances=balances,
+            earn_positions=simple_earn_positions,
+            prices=asset_prices,
+            data_quality=simple_earn_snapshot_quality,
+        )
+        valuation_balances = _valuation_balances(balances, simple_earn_positions)
+        full_snapshot = compute_current_weights(
+            valuation_balances, asset_prices, args.quote
+        )
         listed_assets = ", ".join(sorted(full_snapshot.positions.keys())[:20])
         suffix = " ..." if len(full_snapshot.positions) > 20 else ""
         auditor.log_step(
@@ -1121,17 +1137,20 @@ def run_rebalance(args: argparse.Namespace) -> int:
         auditor.log_step(
             name="execution", status="completed", detail="Trades processed"
         )
-        final_snapshot = snapshot
         latest_balances = balances
         latest_prices = asset_prices
         latest_balances_refresh_succeeded = False
+        final_refresh_failed = False
         try:
             final_balances = client.get_account_balances()
+            latest_balances = final_balances
             latest_prices = _fetch_asset_prices(
                 client, final_balances, refined_targets, args.quote
             )
-            final_snapshot = compute_current_weights(
-                final_balances, latest_prices, args.quote
+            compute_current_weights(
+                _valuation_balances(final_balances, simple_earn_positions),
+                latest_prices,
+                args.quote,
             )
             latest_balances = final_balances
             latest_balances_refresh_succeeded = True
@@ -1144,14 +1163,15 @@ def run_rebalance(args: argparse.Namespace) -> int:
                 )
                 logger.info(detail)
             else:
+                final_refresh_failed = True
                 auditor.log_step(name="final_balances", status="failed", detail=detail)
                 logger.warning(detail)
         except Exception as exc:  # pragma: no cover - defensive refresh
+            final_refresh_failed = True
             detail = f"Failed to refresh final balances: {exc}"
             auditor.log_step(name="final_balances", status="failed", detail=detail)
             logger.warning(detail)
 
-        _print_summary(full_snapshot, final_snapshot)
         after_performance = _build_post_trade_performance_snapshot_payload(
             client=client,
             auditor=auditor,
@@ -1167,6 +1187,11 @@ def run_rebalance(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             spot_balances_fresh=latest_balances_refresh_succeeded,
             pendings=pendings,
+            initial_data_quality=("incomplete" if final_refresh_failed else None),
+        )
+        _print_summary(
+            full_snapshot,
+            _portfolio_weights_from_performance_snapshot(after_performance),
         )
         _persist_performance_snapshot(auditor, after_performance)
         if pendings:
@@ -1340,6 +1365,30 @@ def _balances_from_earn(positions: Sequence[SimpleEarnPosition]) -> list[Balance
     ]
 
 
+def _valuation_balances(
+    spot_balances: Sequence[Balance],
+    earn_positions: Sequence[SimpleEarnPosition],
+) -> list[Balance]:
+    earn_by_asset: dict[str, float] = {}
+    for position in earn_positions:
+        asset = position.asset.upper()
+        earn_by_asset[asset] = earn_by_asset.get(asset, 0.0) + position.total_amount
+
+    quantities: dict[str, float] = {}
+    for balance in spot_balances:
+        asset = balance.asset.upper()
+        if asset.startswith("LD") and earn_by_asset.get(asset[2:], 0.0) > 0:
+            continue
+        quantities[asset] = quantities.get(asset, 0.0) + balance.total
+    for asset, amount in earn_by_asset.items():
+        quantities[asset] = quantities.get(asset, 0.0) + amount
+
+    return [
+        Balance(asset=asset, free=quantity, locked=0.0)
+        for asset, quantity in quantities.items()
+    ]
+
+
 def _build_performance_snapshot_payload(
     *,
     run_id: str,
@@ -1382,6 +1431,82 @@ def _build_performance_snapshot_payload(
     )
 
 
+def _fail_closed_on_unpriced_holdings(
+    *,
+    auditor: AuditLogger,
+    run_id: str,
+    quote: str,
+    spot_balances: Sequence[Balance],
+    earn_positions: Sequence[SimpleEarnPosition],
+    prices: Mapping[str, float],
+    data_quality: str | None = None,
+) -> None:
+    invalid_assets = _unpriced_held_assets(
+        spot_balances=spot_balances,
+        earn_positions=earn_positions,
+        prices=prices,
+        quote=quote,
+    )
+    if not invalid_assets:
+        return
+
+    snapshot = _build_performance_snapshot_payload(
+        run_id=run_id,
+        phase="before",
+        quote=quote,
+        spot_balances=spot_balances,
+        earn_positions=earn_positions,
+        prices=prices,
+        timestamp=_performance_timestamp(),
+        data_quality=data_quality,
+    )
+    snapshot["data_quality"] = "incomplete"
+    snapshot["missing_prices"] = sorted(
+        set(snapshot.get("missing_prices", [])) | invalid_assets
+    )
+    detail = (
+        "Positive Spot or Simple Earn balances have invalid market prices; "
+        "run halted before planning or fund movement"
+    )
+    auditor.log_step(name="valuation_guard", status="failed", detail=detail)
+    _persist_performance_snapshot(auditor, snapshot)
+    raise PortfolioError(detail)
+
+
+def _unpriced_held_assets(
+    *,
+    spot_balances: Sequence[Balance],
+    earn_positions: Sequence[SimpleEarnPosition],
+    prices: Mapping[str, float],
+    quote: str,
+) -> set[str]:
+    quote_asset = quote.upper()
+    matched_earn_assets = {
+        position.asset.upper()
+        for position in earn_positions
+        if position.total_amount > 0
+    }
+    invalid_assets = {
+        balance.asset.upper()
+        for balance in spot_balances
+        if balance.total > 0
+        and balance.asset.upper() != quote_asset
+        and not (
+            balance.asset.upper().startswith("LD")
+            and balance.asset.upper()[2:] in matched_earn_assets
+        )
+        and not _valid_market_price(prices.get(balance.asset.upper()))
+    }
+    invalid_assets.update(
+        position.asset.upper()
+        for position in earn_positions
+        if position.total_amount > 0
+        and position.asset.upper() != quote_asset
+        and not _valid_market_price(prices.get(position.asset.upper()))
+    )
+    return invalid_assets
+
+
 def _build_post_trade_performance_snapshot_payload(
     *,
     client: BinanceClient,
@@ -1398,11 +1523,12 @@ def _build_post_trade_performance_snapshot_payload(
     dry_run: bool,
     spot_balances_fresh: bool,
     pendings: list[str],
+    initial_data_quality: str | None = None,
 ) -> dict[str, Any]:
     latest_balances = list(spot_balances)
     latest_earn_positions = list(earn_positions)
     latest_prices = dict(prices)
-    data_quality = "simulation" if dry_run else "complete"
+    data_quality = initial_data_quality or ("simulation" if dry_run else "complete")
 
     if simple_earn_enabled and products_by_asset:
         if dry_run or spot_balances_fresh:
@@ -1474,7 +1600,7 @@ def _build_post_trade_performance_snapshot_payload(
             pendings.append(detail)
             auditor.log_step(name="prices_snapshot_after", status="failed", detail=detail)
 
-    return _build_performance_snapshot_payload(
+    snapshot = _build_performance_snapshot_payload(
         run_id=run_id,
         phase="after",
         quote=quote,
@@ -1484,6 +1610,25 @@ def _build_post_trade_performance_snapshot_payload(
         timestamp=timestamp,
         data_quality=data_quality,
     )
+    unpriced_after_assets = _unpriced_held_assets(
+        spot_balances=latest_balances,
+        earn_positions=latest_earn_positions,
+        prices=latest_prices,
+        quote=quote,
+    )
+    if unpriced_after_assets:
+        data_quality = "incomplete"
+        snapshot["data_quality"] = data_quality
+        snapshot["missing_prices"] = sorted(
+            set(snapshot.get("missing_prices", [])) | unpriced_after_assets
+        )
+        detail = (
+            "Post-operation valuation has invalid market prices; after snapshot is "
+            "incomplete and completed operations remain in effect"
+        )
+        pendings.append(detail)
+        auditor.log_step(name="prices_snapshot_after", status="warning", detail=detail)
+    return snapshot
 
 
 def _persist_performance_snapshot(
@@ -1495,11 +1640,8 @@ def _persist_performance_snapshot(
         detail = json.dumps(
             {
                 "phase": payload.get("phase"),
-                "total_value": payload.get("total_value"),
-                "spot_value": payload.get("spot_value"),
-                "earn_value": payload.get("earn_value"),
                 "data_quality": payload.get("data_quality"),
-                "missing_prices": payload.get("missing_prices", []),
+                "missing_price_count": len(payload.get("missing_prices", [])),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -1554,8 +1696,15 @@ def _build_holdings_context(
         "totals": {"spot": 0.0, "earn": 0.0, "overall": 0.0},
     }
     quote_asset = quote.upper()
+    matched_earn_assets = {
+        position.asset.upper()
+        for position in earn_positions
+        if position.total_amount > 0
+    }
     for balance in spot_balances:
         asset = balance.asset.upper()
+        if asset.startswith("LD") and asset[2:] in matched_earn_assets:
+            continue
         price = 1.0 if asset == quote_asset else prices.get(asset)
         if price is None:
             continue
@@ -1727,18 +1876,35 @@ def _ensure_target_prices(
     quote: str,
 ) -> Dict[str, float]:
     quote_asset = quote.upper()
+    required_assets = [
+        asset
+        for asset, weight in targets.items()
+        if asset != quote_asset and weight > 0
+    ]
     missing_assets = [
-        asset for asset in targets if asset != quote_asset and asset not in prices
+        asset for asset in required_assets if not _valid_market_price(prices.get(asset))
     ]
     if not missing_assets:
         return prices
     pairs = [f"{asset}{quote_asset}" for asset in missing_assets]
     fetched = client.get_prices(symbols=pairs)
     for symbol, price in fetched.items():
-        if symbol.endswith(quote_asset):
+        if symbol.endswith(quote_asset) and _valid_market_price(price):
             asset = symbol[: -len(quote_asset)]
             prices[asset] = price
+    if any(not _valid_market_price(prices.get(asset)) for asset in required_assets):
+        raise PortfolioError(
+            "Cannot plan rebalance because a target market price is invalid or unavailable"
+        )
     return prices
+
+
+def _valid_market_price(value: Any) -> bool:
+    try:
+        price = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(price) and price > 0
 
 
 def _print_run_detail(detail: Mapping[str, Any]) -> None:
@@ -1783,17 +1949,11 @@ def _init_available_balances(
     full_snapshot: PortfolioSnapshot,
     balances: Sequence[Balance],
 ) -> Dict[str, float]:
-    available: Dict[str, float] = {
-        asset: pos.quantity for asset, pos in snapshot.positions.items()
-    }
+    available: Dict[str, float] = {}
     quote = snapshot.quote_asset
-    if quote in full_snapshot.positions:
-        available[quote] = full_snapshot.positions[quote].quantity
-    else:
-        for bal in balances:
-            if bal.asset.upper() == quote:
-                available[quote] = bal.total
-                break
+    for balance in balances:
+        asset = balance.asset.upper()
+        available[asset] = available.get(asset, 0.0) + balance.free
     available.setdefault(quote, 0.0)
     return available
 
@@ -1838,7 +1998,54 @@ def _summarize_executable_floors(
     logger.info("Pendencias/itens ignorados: %s", preview)
 
 
-def _print_summary(before: object, after: object) -> None:
+def _portfolio_weights_from_performance_snapshot(
+    payload: Any,
+) -> dict[str, float] | None:
+    if not isinstance(payload, Mapping):
+        return None
+    if payload.get("data_quality") not in {"complete", "simulation"}:
+        return None
+    missing_prices = payload.get("missing_prices")
+    asset_values = payload.get("asset_values")
+    total_value = payload.get("total_value")
+    if (
+        not isinstance(missing_prices, (list, tuple))
+        or missing_prices
+        or not isinstance(asset_values, Mapping)
+        or not asset_values
+    ):
+        return None
+
+    try:
+        declared_total = Decimal(str(total_value))
+        if not declared_total.is_finite() or declared_total <= 0:
+            return None
+        values: dict[str, Decimal] = {}
+        for key, raw_value in asset_values.items():
+            if not isinstance(key, str) or ":" not in key:
+                return None
+            source, asset = key.split(":", 1)
+            if source not in {"spot", "earn"} or not asset:
+                return None
+            value = Decimal(str(raw_value))
+            if not value.is_finite() or value < 0:
+                return None
+            asset = asset.upper()
+            values[asset] = values.get(asset, Decimal(0)) + value
+        total = sum(values.values(), Decimal(0))
+        if not total.is_finite() or total <= 0:
+            return None
+        weights = {asset: float(value / total) for asset, value in values.items()}
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+    if any(not math.isfinite(weight) for weight in weights.values()):
+        return None
+    return weights
+
+
+def _print_summary(
+    before: object, after: Mapping[str, float] | None
+) -> None:
     def format_weights(snapshot: object) -> Dict[str, float]:
         return {
             asset: round(position.weight, 4)
@@ -1846,7 +2053,7 @@ def _print_summary(before: object, after: object) -> None:
         }
 
     logger.info("Before weights: %s", format_weights(before))
-    logger.info("After  weights: %s", format_weights(after))
+    logger.info("After  weights: %s", after)
 
 
 if __name__ == "__main__":
