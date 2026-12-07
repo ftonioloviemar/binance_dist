@@ -133,6 +133,9 @@ def _capture_post_trade_snapshot(
     earn=None,
     prices=None,
     spot_balances_fresh=True,
+    reconciliation_events=None,
+    earn_before_complete=False,
+    earn_before_amounts=None,
 ):
     auditor = SnapshotAuditor()
     pendings = []
@@ -151,6 +154,9 @@ def _capture_post_trade_snapshot(
         dry_run=dry_run,
         spot_balances_fresh=spot_balances_fresh,
         pendings=pendings,
+        reconciliation_events=reconciliation_events,
+        earn_before_complete=earn_before_complete,
+        earn_before_amounts=earn_before_amounts,
     )
     return payload, auditor, pendings
 
@@ -244,6 +250,8 @@ def test_subscription_is_skipped_when_pre_subscription_spot_is_stale(monkeypatch
         balances=[Balance(asset="USDT", free=60.0, locked=0.0)],
         earn_positions=[_earn_position("BTC", 40.0)],
     )
+    client.last_simple_earn_positions_complete = True
+    client.last_simple_earn_position_amounts = {("product", "BTC"): Decimal("40")}
     subscriptions = []
 
     def subscribe(**_kwargs):
@@ -254,8 +262,11 @@ def test_subscription_is_skipped_when_pre_subscription_spot_is_stale(monkeypatch
         client,
         products={"BTC": object()},
         spot=[Balance(asset="USDT", free=100.0, locked=0.0)],
-        earn=[_earn_position("BTC", 100.0)],
+        earn=[_earn_position("BTC", 40.0)],
         spot_balances_fresh=False,
+        reconciliation_events=[],
+        earn_before_complete=True,
+        earn_before_amounts={("product", "BTC"): Decimal("40")},
     )
 
     assert subscriptions == []

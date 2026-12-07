@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
 
@@ -591,6 +591,9 @@ def run_rebalance(args: argparse.Namespace) -> int:
     simple_earn_products: dict[str, SimpleEarnProduct] = {}
     simple_earn_by_asset: dict[str, SimpleEarnProduct] = {}
     simple_earn_snapshot_quality = "complete"
+    earn_before_complete = False
+    earn_before_amounts = None
+    earn_operations: list[tuple[str, str, Decimal, str]] = []
 
     try:
         balances = client.get_account_balances()
@@ -602,12 +605,15 @@ def run_rebalance(args: argparse.Namespace) -> int:
         if env_settings.simple_earn_enabled:
             try:
                 simple_earn_positions = client.get_simple_earn_flexible_positions()
+                earn_before_complete = getattr(client, "last_simple_earn_positions_complete", False) is True
+                earn_before_amounts = getattr(client, "last_simple_earn_position_amounts", None)
                 auditor.log_step(
                     name="earn_snapshot",
                     status="info",
                     detail=f"{len(simple_earn_positions)} Simple Earn flex positions",
                 )
             except Exception as exc:
+                earn_before_complete = False
                 pendings.append(f"Simple Earn snapshot failed: {exc}")
                 auditor.log_step(name="earn_snapshot", status="failed", detail=str(exc))
                 simple_earn_positions = []
@@ -1099,6 +1105,7 @@ def run_rebalance(args: argparse.Namespace) -> int:
             _redeem_simple_earn_positions(
                 client=client,
                 positions=simple_earn_positions,
+                reconciliation_events=earn_operations,
                 legacy_fast_redeem_configured=(
                     env_settings.simple_earn_fast_redeem_configured
                 ),
@@ -1188,6 +1195,9 @@ def run_rebalance(args: argparse.Namespace) -> int:
             spot_balances_fresh=latest_balances_refresh_succeeded,
             pendings=pendings,
             initial_data_quality=("incomplete" if final_refresh_failed else None),
+            reconciliation_events=earn_operations,
+            earn_before_complete=earn_before_complete,
+            earn_before_amounts=earn_before_amounts,
         )
         _print_summary(
             full_snapshot,
@@ -1524,6 +1534,9 @@ def _build_post_trade_performance_snapshot_payload(
     spot_balances_fresh: bool,
     pendings: list[str],
     initial_data_quality: str | None = None,
+    reconciliation_events: list[tuple[str, str, Decimal, str]] | None = None,
+    earn_before_complete: bool = False,
+    earn_before_amounts: Mapping[tuple[str, str], Decimal] | None = None,
 ) -> dict[str, Any]:
     latest_balances = list(spot_balances)
     latest_earn_positions = list(earn_positions)
@@ -1539,6 +1552,7 @@ def _build_post_trade_performance_snapshot_payload(
                 dry_run=dry_run,
                 auditor=auditor,
                 pendings=pendings,
+                reconciliation_events=reconciliation_events,
             )
         else:
             detail = (
@@ -1564,6 +1578,8 @@ def _build_post_trade_performance_snapshot_payload(
 
         try:
             latest_earn_positions = client.get_simple_earn_flexible_positions()
+            earn_after_complete = getattr(client, "last_simple_earn_positions_complete", False) is True
+            earn_after_amounts = getattr(client, "last_simple_earn_position_amounts", None)
             auditor.log_step(
                 name="earn_snapshot_after",
                 status="completed",
@@ -1576,6 +1592,8 @@ def _build_post_trade_performance_snapshot_payload(
             # The positions captured before redemption are stale. Never reuse them
             # when the post-operation query fails.
             latest_earn_positions = []
+            earn_after_complete = False
+            earn_after_amounts = None
             data_quality = "incomplete"
             detail = (
                 "Failed to refresh post-operation Simple Earn positions; "
@@ -1585,6 +1603,24 @@ def _build_post_trade_performance_snapshot_payload(
             auditor.log_step(
                 name="earn_snapshot_after", status="failed", detail=detail
             )
+
+        if simple_earn_enabled:
+            rejected_count = sum(
+                status == "rejected" for _, _, _, status in reconciliation_events or []
+            )
+            if rejected_count:
+                data_quality = "incomplete"
+                auditor.log_step(name="earn_reconciliation", status="warning",
+                                 detail=f"operation rejected: {rejected_count}")
+            reason, count = _reconcile_earn_positions(
+                earn_positions, latest_earn_positions, reconciliation_events or [],
+                earn_before_complete, earn_after_complete,
+                earn_before_amounts, earn_after_amounts,
+            )
+            if reason:
+                data_quality = "incomplete"
+                auditor.log_step(name="earn_reconciliation", status="warning",
+                                 detail=f"{reason}: {count}")
 
         combined_balances = [
             *latest_balances,
@@ -1747,6 +1783,99 @@ def _map_products_by_asset(
     return mapping
 
 
+def _record_earn_operation(
+    events: list[tuple[str, str, Decimal, str]] | None,
+    product: str,
+    asset: str,
+    amount: float,
+    response: Any,
+) -> None:
+    if events is None:
+        return
+    try:
+        success = response.get("success") if isinstance(response, Mapping) else None
+        status = "accepted" if success is True else "rejected" if success is False else "uncertain"
+        # Match the client's formatting, not the display precision in the audit log.
+        sent = Decimal(f"{amount:.10f}".rstrip("0").rstrip("."))
+        if not sent.is_finite() or not product or not asset:
+            status = "uncertain"
+        events.append((product, asset.upper(), sent, status))
+    except Exception:
+        events.append(("", "", Decimal(0), "uncertain"))
+
+
+def _safely_record_earn_operation(
+    events: list[tuple[str, str, Decimal, str]] | None,
+    product: str,
+    asset: str,
+    amount: float,
+    response: Any,
+) -> None:
+    try:
+        _record_earn_operation(events, product, asset, amount, response)
+    except Exception:
+        if events is not None:
+            try:
+                events.append(("", "", Decimal(0), "uncertain"))
+            except Exception:
+                pass
+
+
+def _reconcile_earn_positions(
+    before: Sequence[SimpleEarnPosition],
+    after: Sequence[SimpleEarnPosition],
+    events: Sequence[tuple[str, str, Decimal, str]],
+    before_complete: bool,
+    after_complete: bool,
+    before_amounts: Mapping[tuple[str, str], Decimal] | None,
+    after_amounts: Mapping[tuple[str, str], Decimal] | None,
+) -> tuple[str, int]:
+    try:
+        if not before_complete or not after_complete:
+            return "position data incomplete", int(not before_complete) + int(not after_complete)
+        uncertain = sum(status == "uncertain" for _, _, _, status in events)
+        if uncertain:
+            return "operation outcome uncertain", uncertain
+
+        def amounts_for(positions: Sequence[SimpleEarnPosition]) -> dict[tuple[str, str], Decimal]:
+            result: dict[tuple[str, str], Decimal] = {}
+            for position in positions:
+                key = (position.product_id, position.asset.upper())
+                value = Decimal(str(position.total_amount))
+                if not all(key) or key in result or not value.is_finite() or value < 0:
+                    raise ValueError("invalid position")
+                result[key] = value
+            return result
+
+        initial = dict(before_amounts) if before_amounts is not None else amounts_for(before)
+        observed = dict(after_amounts) if after_amounts is not None else amounts_for(after)
+        quantities = [*initial.values(), *observed.values(), *(event[2] for event in events)]
+        if any(not value.is_finite() for value in quantities):
+            raise ValueError("invalid quantity")
+        highest = max((value.adjusted() for value in quantities), default=0)
+        lowest = min((value.as_tuple().exponent for value in quantities), default=0)
+        precision = max(28, highest - min(lowest, -8) + len(str(len(events) + 1)) + 2)
+        if precision > 10000:
+            raise ValueError("quantity precision exceeds limit")
+        with localcontext() as context:
+            context.prec = precision
+            expected = dict(initial)
+            affected: set[tuple[str, str]] = set()
+            for product, asset, amount, status in events:
+                if status in {"accepted", "rejected"}:
+                    affected.add((product, asset))
+                if status == "accepted":
+                    key = (product, asset)
+                    expected[key] = expected.get(key, Decimal(0)) + amount
+            mismatches = sum(
+                abs(expected.get(key, Decimal(0)) - observed.get(key, Decimal(0))) > Decimal("0.00000001")
+                for key in affected
+            )
+        return ("position mismatch", mismatches) if mismatches else ("", 0)
+    except Exception:
+        return "position validation failed", 1
+
+
 def _redeem_simple_earn_positions(
     *,
     client: BinanceClient,
@@ -1756,6 +1885,7 @@ def _redeem_simple_earn_positions(
     dry_run: bool,
     auditor: AuditLogger,
     pendings: list[str],
+    reconciliation_events: list[tuple[str, str, Decimal, str]] | None = None,
 ) -> None:
     configured_detail = (
         f"configured={str(legacy_fast_redeem_value).lower()}"
@@ -1780,12 +1910,14 @@ def _redeem_simple_earn_positions(
             auditor.log_step(name="earn_redeem", status="simulated", detail=detail)
             continue
         try:
-            client.redeem_simple_earn_flexible(
+            response = client.redeem_simple_earn_flexible(
                 product_id=position.product_id,
                 amount=amount,
             )
+            _safely_record_earn_operation(reconciliation_events, position.product_id, position.asset, -amount, response)
             auditor.log_step(name="earn_redeem", status="completed", detail=detail)
         except Exception as exc:
+            _safely_record_earn_operation(reconciliation_events, position.product_id, position.asset, -amount, None)
             message = f"Redeem {position.asset}: {exc}"
             pendings.append(message)
             auditor.log_step(name="earn_redeem", status="failed", detail=message)
@@ -1799,6 +1931,7 @@ def _subscribe_simple_earn_balances(
     dry_run: bool,
     auditor: AuditLogger,
     pendings: list[str],
+    reconciliation_events: list[tuple[str, str, Decimal, str]] | None = None,
 ) -> None:
     for balance in balances:
         asset = balance.asset.upper()
@@ -1816,11 +1949,13 @@ def _subscribe_simple_earn_balances(
             auditor.log_step(name="earn_subscribe", status="simulated", detail=detail)
             continue
         try:
-            client.subscribe_simple_earn_flexible(
+            response = client.subscribe_simple_earn_flexible(
                 product_id=product.product_id, amount=amount
             )
+            _safely_record_earn_operation(reconciliation_events, product.product_id, asset, amount, response)
             auditor.log_step(name="earn_subscribe", status="completed", detail=detail)
         except Exception as exc:
+            _safely_record_earn_operation(reconciliation_events, product.product_id, asset, amount, None)
             message = f"Subscribe {asset}: {exc}"
             pendings.append(message)
             auditor.log_step(name="earn_subscribe", status="failed", detail=message)

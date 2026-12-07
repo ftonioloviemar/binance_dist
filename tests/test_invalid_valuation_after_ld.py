@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,8 @@ def test_after_snapshot_matched_ld_alias_is_complete_without_double_counting(
             Balance(asset='LDTEST', free=2, locked=0)]
     earn = [SimpleEarnPosition(product_id='synthetic', asset='TEST',
         total_amount=2, redeemable_amount=2, can_fast_redeem=True)]
+    before_earn = [SimpleEarnPosition(product_id='synthetic', asset='TEST',
+        total_amount=3, redeemable_amount=1, can_fast_redeem=True)]
     steps = [{'name': 'earn_redeem', 'status': 'completed', 'detail': 'synthetic'}]
     seen_balances = []
 
@@ -29,6 +32,9 @@ def test_after_snapshot_matched_ld_alias_is_complete_without_double_counting(
             steps.append(kwargs)
 
     class Client:
+        last_simple_earn_positions_complete = True
+        last_simple_earn_position_amounts = {('synthetic', 'TEST'): Decimal('2')}
+
         def get_account_balances(self):
             return spot
 
@@ -45,10 +51,12 @@ def test_after_snapshot_matched_ld_alias_is_complete_without_double_counting(
     monkeypatch.setattr(app, '_fetch_asset_prices', fetch_prices)
     result = app._build_post_trade_performance_snapshot_payload(
         client=Client(), auditor=Auditor(), run_id='synthetic', quote='USDQ',
-        spot_balances=spot, earn_positions=earn, prices={'TEST': 3}, targets={},
+        spot_balances=spot, earn_positions=before_earn, prices={'TEST': 3}, targets={},
         timestamp='2026-01-01T00:00:00Z', products_by_asset={},
         simple_earn_enabled=True, dry_run=False, spot_balances_fresh=True,
-        pendings=[],
+        pendings=[], reconciliation_events=[('synthetic', 'TEST', Decimal('-1'), 'accepted')],
+        earn_before_complete=True,
+        earn_before_amounts={('synthetic', 'TEST'): Decimal('3')},
     )
 
     assert ('LDTEST', 2) in seen_balances
@@ -79,6 +87,8 @@ def test_run_persists_complete_after_snapshot_for_matched_ld_alias(
     after = [*initial, Balance(asset='LDTEST', free=2, locked=0)]
     earn = [SimpleEarnPosition(product_id='synthetic', asset='TEST',
         total_amount=2, redeemable_amount=2, can_fast_redeem=True)]
+    before_earn = [SimpleEarnPosition(product_id='synthetic', asset='TEST',
+        total_amount=3, redeemable_amount=1, can_fast_redeem=True)]
 
     class Auditor:
         run_id = 'synthetic-run'
@@ -101,13 +111,18 @@ def test_run_persists_complete_after_snapshot_for_matched_ld_alias(
     class Client:
         def __init__(self, **kwargs):
             self.spot_calls = 0
+            self.earn_calls = 0
+            self.last_simple_earn_positions_complete = True
 
         def get_account_balances(self):
             self.spot_calls += 1
             return initial if self.spot_calls <= 2 else after
 
         def get_simple_earn_flexible_positions(self):
-            return earn
+            self.earn_calls += 1
+            amount = Decimal('3') if self.earn_calls == 1 else Decimal('2')
+            self.last_simple_earn_position_amounts = {('synthetic', 'TEST'): amount}
+            return before_earn if self.earn_calls == 1 else earn
 
         def get_simple_earn_flexible_products(self):
             return {}
@@ -126,6 +141,7 @@ def test_run_persists_complete_after_snapshot_for_matched_ld_alias(
 
     def redeem(**kwargs):
         actions.append('redeem')
+        kwargs['reconciliation_events'].append(('synthetic', 'TEST', Decimal('-1'), 'accepted'))
         kwargs['auditor'].log_step(name='earn_redeem', status='completed', detail='completed')
 
     def execute(**kwargs):

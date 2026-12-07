@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from typing import Any, Dict, Iterable, Mapping, MutableMapping, Sequence
 
 import hashlib
@@ -217,6 +218,8 @@ class BinanceClient:
         self.session = session or requests.Session()
         self.session.headers.update({"X-MBX-APIKEY": api_key})
         self._timestamp_offset_ms = 0
+        self.last_simple_earn_positions_complete = False
+        self.last_simple_earn_position_amounts: dict[tuple[str, str], Decimal] | None = None
 
     def close(self) -> None:
         self.session.close()
@@ -310,8 +313,11 @@ class BinanceClient:
         return products
 
     def get_simple_earn_flexible_positions(self) -> list[SimpleEarnPosition]:
+        self.last_simple_earn_positions_complete = False
+        self.last_simple_earn_position_amounts = None
         params: Dict[str, Any] = {"current": 1, "size": 100}
         payload = self._request("GET", "/sapi/v1/simple-earn/flexible/position", params=params, signed=True)
+        self.last_simple_earn_positions_complete, self.last_simple_earn_position_amounts = _validate_earn_position_payload(payload)
         rows = payload.get("rows") if isinstance(payload, Mapping) else payload
         positions: list[SimpleEarnPosition] = []
         if isinstance(rows, list):
@@ -411,6 +417,89 @@ class BinanceClient:
         response.raise_for_status()
         server_time = int(response.json()["serverTime"])
         self._timestamp_offset_ms = server_time - int(time.time() * 1000)
+
+
+def _validate_earn_position_payload(payload: Any) -> tuple[bool, dict[tuple[str, str], Decimal]]:
+    amounts: dict[tuple[str, str], Decimal] = {}
+    asset_amounts: dict[str, list[Decimal]] = {}
+    asset_float_totals: dict[str, float] = {}
+    try:
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("rows"), list):
+            return False, amounts
+        rows = payload["rows"]
+        total = payload.get("total")
+        if isinstance(total, bool) or not isinstance(total, (int, str)):
+            return False, amounts
+        if not str(total).isdigit() or int(total) != len(rows):
+            return False, amounts
+        for row in rows:
+            if not isinstance(row, Mapping):
+                return False, {}
+            product, asset = row.get("productId"), row.get("asset")
+            if not isinstance(product, str) or not product or not isinstance(asset, str) or not asset:
+                return False, {}
+            def quantity(value: Any) -> Decimal:
+                if isinstance(value, (bool, float)) or value is None or value == "":
+                    raise ValueError("invalid quantity")
+                result = Decimal(str(value))
+                if not result.is_finite() or result < 0:
+                    raise ValueError("invalid quantity")
+                return result
+
+            total_value = row.get("totalAmount")
+            fallback_value = row.get("amount")
+            has_total = total_value is not None and total_value != ""
+            has_fallback = fallback_value is not None and fallback_value != ""
+            if not has_total and not has_fallback:
+                return False, {}
+            amount = quantity(total_value if has_total else fallback_value)
+            if has_total and has_fallback and quantity(fallback_value) != amount:
+                return False, {}
+            parsed_amount = Decimal.from_float(float(total_value or fallback_value or 0))
+            if not parsed_amount.is_finite():
+                return False, {}
+            precision = max(
+                28,
+                max(amount.adjusted(), parsed_amount.adjusted())
+                - min(amount.as_tuple().exponent, parsed_amount.as_tuple().exponent, -8)
+                + 3,
+            )
+            if precision > 10000:
+                return False, {}
+            with localcontext() as context:
+                context.prec = precision
+                if abs(amount - parsed_amount) > Decimal("0.00000001"):
+                    return False, {}
+            if "redeemableAmount" in row:
+                redeemable = quantity(row["redeemableAmount"])
+                if redeemable > amount:
+                    return False, {}
+            key = (product, asset.upper())
+            if key in amounts:
+                return False, {}
+            amounts[key] = amount
+            asset_amounts.setdefault(key[1], []).append(amount)
+            asset_float_totals[key[1]] = asset_float_totals.get(key[1], 0.0) + float(parsed_amount)
+        for asset, values in asset_amounts.items():
+            float_total = Decimal.from_float(asset_float_totals[asset])
+            if not float_total.is_finite():
+                return False, {}
+            quantities = [*values, float_total]
+            precision = max(
+                28,
+                max(value.adjusted() for value in quantities)
+                - min(*(value.as_tuple().exponent for value in quantities), -8)
+                + len(str(len(values))) + 3,
+            )
+            if precision > 10000:
+                return False, {}
+            with localcontext() as context:
+                context.prec = precision
+                if abs(sum(values, Decimal(0)) - float_total) > Decimal("0.00000001"):
+                    return False, {}
+        return True, amounts
+    except Exception:
+        return False, {}
 
 
 def _format_decimal(value: float) -> str:
